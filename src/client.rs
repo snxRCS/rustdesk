@@ -956,7 +956,11 @@ impl Client {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
-            licence_key: key.to_owned(),
+            // CallerProof v1: identifies this caller to remoteops-api's access_allowlist check.
+            // Reuses the existing licence_key wire field (no schema change); `key` (the
+            // rendezvous server's own pubkey) keeps doing its separate job of securing this
+            // socket via secure_tcp/secure_tcp_required above, untouched by this change.
+            licence_key: hbb_common::caller_proof::generate_caller_proof_token(),
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
             udp_port: udp_nat_port as _,
@@ -1829,6 +1833,8 @@ impl Client {
                 relay_server: relay_server.clone(),
                 secure,
                 switch_code: switch_code.to_owned(),
+                // CallerProof v1, see the comment at the PunchHoleRequest call site above.
+                licence_key: hbb_common::caller_proof::generate_caller_proof_token(),
                 ..Default::default()
             });
             socket.send(&msg_out).await?;
@@ -1856,7 +1862,9 @@ impl Client {
         peer: &str,
         uuid: String,
         relay_server: String,
-        key: &str,
+        // No longer used to populate licence_key (see CallerProof v1 comment below); kept so
+        // this signature doesn't ripple into its caller for what is otherwise a dead parameter.
+        _key: &str,
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
@@ -1872,7 +1880,8 @@ impl Client {
         .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
-            licence_key: key.to_owned(),
+            // CallerProof v1, see the comment at the PunchHoleRequest call site above.
+            licence_key: hbb_common::caller_proof::generate_caller_proof_token(),
             id: peer.to_owned(),
             uuid,
             conn_type: conn_type.into(),
