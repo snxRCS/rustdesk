@@ -31,9 +31,11 @@ fn get_custom_server_from_config_string(s: &str) -> ResultType<CustomServer> {
     let data = URL_SAFE_NO_PAD
         .decode(&tmp)
         .or_else(|_| URL_SAFE.decode(&tmp))?;
-    if let Ok(lic) = serde_json::from_slice::<CustomServer>(&data) {
-        return Ok(lic);
-    }
+    // SECURITY: `data` must be Ed25519-verified before it is trusted as a `CustomServer`.
+    // Do NOT special-case "it happens to parse as CustomServer JSON" as an unsigned fast path --
+    // every field of `CustomServer` is `#[serde(default)]`, so essentially any base64 blob
+    // (including one an attacker picks by naming/renaming the installer file) parses successfully
+    // and would otherwise be accepted as a trusted server/key with no signature check at all.
     if let Ok(data) = sign::verify(&data, &pk) {
         Ok(serde_json::from_slice::<CustomServer>(&data)?)
     } else {
@@ -65,7 +67,6 @@ pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
         let stripped = &s[s.to_ascii_lowercase().find("host=").unwrap_or(0)..s.len()];
         let strs: Vec<&str> = stripped.split(",").collect();
         let mut host = String::default();
-        let mut key = String::default();
         let mut api = String::default();
         let mut relay = String::default();
         let strs_iter = strs.iter();
@@ -74,9 +75,6 @@ pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
             if el_lower.starts_with("host=") {
                 host = el.chars().skip(5).collect();
             }
-            if el_lower.starts_with("key=") {
-                key = el.chars().skip(4).collect();
-            }
             if el_lower.starts_with("api=") {
                 api = el.chars().skip(4).collect();
             }
@@ -84,9 +82,18 @@ pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
                 relay = el.chars().skip(6).collect();
             }
         }
+        // SECURITY: `host=`/`api=`/`relay=` are plain, unauthenticated routing/cosmetic hints
+        // parsed straight out of an (attacker-controllable) executable file name, with no
+        // signature or crypto involved at all. A `key=` token in this same literal format must
+        // never be allowed to set `CustomServer::key`, because that field later becomes the
+        // Ed25519 public key (`rs_pk`) used to authenticate the rendezvous-server handshake --
+        // letting this unauthenticated path set it would let anyone who controls the installer's
+        // file name pin an attacker-controlled trust anchor. `key` is intentionally left empty
+        // here; it may only come from the signature-verified path in
+        // `get_custom_server_from_config_string`.
         return Ok(CustomServer {
             host,
-            key,
+            key: String::default(),
             api,
             relay,
         });
@@ -138,7 +145,9 @@ mod test {
                 relay: "".to_owned(),
             }
         );
-        // key in these tests is "foobar.,2" base64 encoded
+        // SECURITY: `key=` in this unsigned, no-crypto `host=` literal format must never set
+        // `CustomServer::key` (see the comment in `get_custom_server_from_string`) -- it is
+        // always empty here, regardless of what `key=` value is present in the string.
         assert_eq!(
             get_custom_server_from_string(
                 "rustdesk-host=server.example.net,api=abc,key=Zm9vYmFyLiwyCg==.exe"
@@ -146,7 +155,7 @@ mod test {
             .unwrap(),
             CustomServer {
                 host: "server.example.net".to_owned(),
-                key: "Zm9vYmFyLiwyCg==".to_owned(),
+                key: "".to_owned(),
                 api: "abc".to_owned(),
                 relay: "".to_owned(),
             }
@@ -158,7 +167,7 @@ mod test {
             .unwrap(),
             CustomServer {
                 host: "server.example.net".to_owned(),
-                key: "Zm9vYmFyLiwyCg==".to_owned(),
+                key: "".to_owned(),
                 api: "".to_owned(),
                 relay: "".to_owned(),
             }
@@ -170,7 +179,7 @@ mod test {
             .unwrap(),
             CustomServer {
                 host: "server.example.net".to_owned(),
-                key: "Zm9vYmFyLiwyCg==".to_owned(),
+                key: "".to_owned(),
                 api: "".to_owned(),
                 relay: "server.example.net".to_owned(),
             }
@@ -182,7 +191,7 @@ mod test {
             .unwrap(),
             CustomServer {
                 host: "server.example.net".to_owned(),
-                key: "Zm9vYmFyLiwyCg==".to_owned(),
+                key: "".to_owned(),
                 api: "".to_owned(),
                 relay: "server.example.net".to_owned(),
             }
@@ -243,7 +252,7 @@ mod test {
             .unwrap(),
             CustomServer {
                 host: "server.example.net".to_owned(),
-                key: "Zm9vYmFyLiwyCg==".to_owned(),
+                key: "".to_owned(),
                 api: "".to_owned(),
                 relay: "".to_owned(),
             }

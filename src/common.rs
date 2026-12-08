@@ -1312,9 +1312,19 @@ fn get_api_server_(api: String, custom: String) -> String {
             } else {
                 s
             };
-            return format!("http://{}:{}", s, config::RENDEZVOUS_PORT - 2);
+            // SECURITY: use https rather than plaintext http for a self-hosted custom
+            // rendezvous server's admin API. `post_request_http`/`create_http_client_async`
+            // already probe and cache per-URL TLS behavior (rustls -> rustls with
+            // danger_accept_invalid_certs -> native-tls, see `hbbs_http/http_client.rs` and
+            // `get_cached_tls_accept_invalid_cert`), so a self-signed certificate on this admin
+            // API is tolerated. NOTE: that probing only retries *certificate validation*
+            // strategies against a server that does speak TLS; it does not fall back to plain
+            // HTTP if the admin API has no TLS listener at all on this port. A self-hosted hbbs
+            // whose admin API is plain HTTP-only will need a TLS-terminating reverse proxy (or
+            // native TLS support) on this port after this change.
+            return format!("https://{}:{}", s, config::RENDEZVOUS_PORT - 2);
         } else {
-            return format!("http://{}", s);
+            return format!("https://{}", s);
         }
     }
     "https://admin.rustdesk.com".to_owned()
@@ -2165,12 +2175,12 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
-        }
-    }
+    // SECURITY: the verified `Config`/custom.txt key (populated only after
+    // `get_custom_server_from_config_string`'s mandatory `sign::verify`, see
+    // `custom_server.rs`) must take priority over the exe-filename-derived license. The
+    // exe-filename-derived key is now itself signature-verified too, but it is still
+    // attacker-influenceable via the distributed file's name (e.g. a trojanized/renamed
+    // installer), so it is only used as a fallback when no verified key is configured.
     #[cfg(target_os = "ios")]
     let mut key = Config::get_option("key");
     #[cfg(not(target_os = "ios"))]
@@ -2180,6 +2190,14 @@ pub async fn get_key(sync: bool) -> String {
         let mut options = crate::ipc::get_options_async().await;
         options.remove("key").unwrap_or_default()
     };
+    #[cfg(windows)]
+    if key.is_empty() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.key.is_empty() {
+                key = lic.key;
+            }
+        }
+    }
     if key.is_empty() {
         key = config::RS_PUB_KEY.to_owned();
     }
@@ -3287,7 +3305,7 @@ mod tests {
     fn test_api_server_from_bare_ipv6_rendezvous_server() {
         assert_eq!(
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
-            "http://[2001:db8::1]:21114"
+            "https://[2001:db8::1]:21114"
         );
     }
 

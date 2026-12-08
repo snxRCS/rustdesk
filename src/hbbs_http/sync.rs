@@ -7,8 +7,10 @@ use std::{
 #[cfg(not(any(target_os = "ios")))]
 use crate::{common::API_LOG_INTERVAL, ui_interface::get_builtin_option, Connection};
 use hbb_common::{
+    base64::{engine::general_purpose::STANDARD, Engine as _},
     config::{self, Config, LocalConfig},
     log,
+    sodiumoxide::crypto::sign,
     tokio::{self, sync::broadcast, time::Instant},
 };
 use base::config::keys;
@@ -17,6 +19,45 @@ use serde_json::{json, Value};
 
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
 const TIME_CONN: Duration = Duration::from_secs(3);
+
+// Domain-separation context for heartbeat strategy/disconnect signatures, mirroring the pattern
+// used for update metadata (`update_metadata.rs`'s `UPDATE_METADATA_SIGNATURE_CONTEXT`) and the
+// CallerProof tokens (`hbb_common::caller_proof`).
+const HEARTBEAT_STRATEGY_SIGNATURE_CONTEXT: &[u8] = b"RustDesk heartbeat strategy v1\n";
+
+/// Verifies a heartbeat response's privileged `disconnect`/`strategy` fields against the
+/// rendezvous server's own already-pinned Ed25519 public key (`keys::OPTION_KEY`, the same key
+/// `RS_PUB_KEY`/`get_rs_pk` use, and which `BLOCKED_CONFIG_OPTIONS` already protects from being
+/// overwritten by a strategy push). This is an existing root of trust: it requires no new key
+/// provisioning, and a server that doesn't have the matching secret key cannot forge a strategy
+/// push.
+///
+/// `canonical_bytes` must be the canonical JSON bytes of whichever of `disconnect`/`strategy` are
+/// present (see call site); `sig_b64` is the base64 (standard alphabet) encoding of a raw 64-byte
+/// Ed25519 detached signature over `HEARTBEAT_STRATEGY_SIGNATURE_CONTEXT || canonical_bytes`.
+fn verify_heartbeat_payload(canonical_bytes: &[u8], sig_b64: &str) -> bool {
+    let Some(pk) = crate::common::get_rs_pk(&Config::get_option(keys::OPTION_KEY)) else {
+        // No pinned rendezvous-server key configured: there is no trust anchor to check the
+        // signature against, so treat any strategy/disconnect push as untrusted.
+        return false;
+    };
+    let Ok(raw_sig) = STANDARD.decode(sig_b64) else {
+        return false;
+    };
+    if raw_sig.len() != 64 {
+        return false;
+    }
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(&raw_sig);
+    let Ok(signature) = sign::Signature::from_bytes(&sig_bytes) else {
+        return false;
+    };
+    let mut signed =
+        Vec::with_capacity(HEARTBEAT_STRATEGY_SIGNATURE_CONTEXT.len() + canonical_bytes.len());
+    signed.extend_from_slice(HEARTBEAT_STRATEGY_SIGNATURE_CONTEXT);
+    signed.extend_from_slice(canonical_bytes);
+    sign::verify_detached(&signature, &signed, &pk)
+}
 
 #[cfg(any(not(target_os = "ios"), test))]
 fn idle_heartbeat_interval() -> Duration {
@@ -264,12 +305,52 @@ async fn start_hbbs_sync_async() {
                             config::Status::set("sysinfo_hash", "".to_owned());
                             log::info!("sysinfo required to forcely update");
                         }
-                        if let Some(conns)  = rsp.remove("disconnect") {
+                        // SECURITY: `disconnect` (force-disconnects sessions) and `strategy`
+                        // (-> `Config::set_options` via `handle_config_options`) are privileged --
+                        // they must never be applied unless the server proves it holds the
+                        // secret key matching the pinned `keys::OPTION_KEY` public key, via a
+                        // `sig` field. `BLOCKED_CONFIG_OPTIONS` is a denylist, not an allowlist,
+                        // so it alone is not sufficient (e.g. `access-mode`, `approve-mode`,
+                        // `verification-method`, `whitelist`, `id-whitelist` are not on it). If
+                        // neither field is present there is nothing privileged to authenticate,
+                        // so no signature is required.
+                        let disconnect = rsp.remove("disconnect");
+                        let strategy = rsp.remove("strategy");
+                        let sig = rsp
+                            .remove("sig")
+                            .and_then(|v| v.as_str().map(str::to_owned));
+                        let (disconnect, strategy) = if disconnect.is_some() || strategy.is_some() {
+                            let mut canonical = serde_json::Map::new();
+                            if let Some(d) = &disconnect {
+                                canonical.insert("disconnect".to_owned(), d.clone());
+                            }
+                            if let Some(st) = &strategy {
+                                canonical.insert("strategy".to_owned(), st.clone());
+                            }
+                            let canonical_bytes = Value::Object(canonical).to_string().into_bytes();
+                            let verified = sig
+                                .as_deref()
+                                .map(|sig_b64| verify_heartbeat_payload(&canonical_bytes, sig_b64))
+                                .unwrap_or(false);
+                            if verified {
+                                (disconnect, strategy)
+                            } else {
+                                hbb_common::throttled_log!(
+                                    API_LOG_INTERVAL,
+                                    warn,
+                                    "Dropping heartbeat disconnect/strategy push: missing or invalid signature"
+                                );
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        if let Some(conns)  = disconnect {
                                 if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
                                     SENDER.lock().unwrap().send(conns).ok();
                                 }
                         }
-                        if let Some(strategy) = rsp.remove("strategy") {
+                        if let Some(strategy) = strategy {
                             if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
                                 #[cfg(all(target_os = "linux", feature = "drm"))]
                                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
